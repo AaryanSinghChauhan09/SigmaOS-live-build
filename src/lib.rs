@@ -1,445 +1,252 @@
-//! SigmaOS-live-build — SigmaOS Debian-compatible live ISO & squashfs build orchestrator (lb config, lb build, deb822 package lists)
-//!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
-
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+//! SigmaOS live ISO & squashfs build orchestrator (`SigmaOS-live-build`).
+//!
+//! Provides deterministic `lb config` generation, `deb822` signed-by archive
+//! validation, pinned-suite enforcement, `SOURCE_DATE_EPOCH` reproducibility
+//! checks, and `--dry-run`/`--apply` live-ISO build planning.
+
+use std::fs;
+use std::path::{Component, Path};
+
+use thiserror::Error;
+
+/// Errors returned by `SigmaOS-live-build`.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LiveBuildError {
+    /// Input path contains `..` traversal.
+    #[error("unsafe path rejected: {0}")]
+    UnsafePath(String),
+
+    /// Floating suite name (e.g. `stable`, `testing`) is disallowed.
+    #[error("floating suite '{0}' is disallowed; use a pinned suite")]
+    FloatingSuite(String),
+
+    /// Configuration or validation error.
+    #[error("live-build validation error: {0}")]
+    Validation(String),
+
+    /// I/O error.
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+/// Supported target architectures.
+pub const SUPPORTED_ARCHES: &[&str] = &["amd64", "arm64", "riscv64"];
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// Floating suite names rejected for reproducible live builds.
+pub const FLOATING_SUITES: &[&str] = &["stable", "testing", "oldstable", "oldoldstable"];
+
+/// Live-build configuration model (`lb config`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBuildConfig {
+    /// Pinned distribution suite (e.g. `trixie`).
+    pub suite: String,
+    /// Target architecture (`amd64`, `arm64`, `riscv64`).
+    pub architecture: String,
+    /// Reproducible build timestamp (`SOURCE_DATE_EPOCH`).
+    pub source_date_epoch: u64,
+    /// Archive keyring path for `Signed-By:`.
+    pub keyring_path: String,
+    /// Archive components (`main`, `non-free-firmware`).
+    pub archive_areas: Vec<String>,
+    /// Package list entries.
+    pub packages: Vec<String>,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+/// Structured result of a live-build validation or build plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildPlan {
+    /// Pinned suite.
+    pub suite: String,
+    /// Target architecture.
+    pub architecture: String,
+    /// Reproducible `SOURCE_DATE_EPOCH`.
+    pub source_date_epoch: u64,
+    /// Ordered build stages.
+    pub stages: Vec<String>,
+    /// Whether execution was skipped due to `--dry-run`.
+    pub dry_run: bool,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Validate that a path contains no `..` traversal components.
+pub fn validate_safe_path(path: &Path) -> Result<(), LiveBuildError> {
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(LiveBuildError::UnsafePath(path.display().to_string()));
+        }
     }
+    Ok(())
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
+/// Validate a pinned suite name, rejecting floating suites.
+pub fn validate_suite(suite: &str) -> Result<(), LiveBuildError> {
+    let trimmed = suite.trim();
+    if trimmed.is_empty() {
+        return Err(LiveBuildError::Validation("suite cannot be empty".into()));
+    }
+    if FLOATING_SUITES.contains(&trimmed) {
+        return Err(LiveBuildError::FloatingSuite(trimmed.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate a target architecture.
+pub fn validate_arch(arch: &str) -> Result<(), LiveBuildError> {
+    let trimmed = arch.trim();
+    if SUPPORTED_ARCHES.contains(&trimmed) {
         Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
+    } else {
+        Err(LiveBuildError::Validation(format!(
+            "unsupported architecture '{trimmed}'"
+        )))
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// Render a deterministic `auto/config` script from `LiveBuildConfig`.
+pub fn render_auto_config(cfg: &LiveBuildConfig) -> Result<String, LiveBuildError> {
+    validate_suite(&cfg.suite)?;
+    validate_arch(&cfg.architecture)?;
+    if cfg.keyring_path.trim().is_empty() {
+        return Err(LiveBuildError::Validation(
+            "keyring_path cannot be empty (signed-by required)".into(),
+        ));
+    }
+
+    let areas = if cfg.archive_areas.is_empty() {
+        "main non-free-firmware".to_string()
+    } else {
+        cfg.archive_areas.join(" ")
+    };
+
+    Ok(format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         export SOURCE_DATE_EPOCH=\"{epoch}\"\n\
+         lb config noauto \\\n\
+           --distribution \"{suite}\" \\\n\
+           --architectures \"{arch}\" \\\n\
+           --archive-areas \"{areas}\" \\\n\
+           --bootloader-efi grub-efi \\\n\
+           --bootloader-bios grub-pc \\\n\
+           --chroot-squashfs-compression-type zstd \\\n\
+           \"${{@}}\"\n",
+        epoch = cfg.source_date_epoch,
+        suite = cfg.suite,
+        arch = cfg.architecture,
+        areas = areas
+    ))
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
+/// Render a `deb822` `.sources` file enforcing `Signed-By:` (never `apt-key`).
+pub fn render_deb822_sources(cfg: &LiveBuildConfig) -> Result<String, LiveBuildError> {
+    validate_suite(&cfg.suite)?;
+    validate_safe_path(Path::new(&cfg.keyring_path))?;
+    if cfg.keyring_path.trim().is_empty() {
+        return Err(LiveBuildError::Validation(
+            "deb822 sources require Signed-By keyring path".into(),
+        ));
     }
+    let areas = if cfg.archive_areas.is_empty() {
+        "main non-free-firmware".to_string()
+    } else {
+        cfg.archive_areas.join(" ")
+    };
 
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
+    Ok(format!(
+        "Types: deb\n\
+         URIs: https://deb.debian.org/debian\n\
+         Suites: {suite} {suite}-updates\n\
+         Components: {areas}\n\
+         Signed-By: {keyring}\n",
+        suite = cfg.suite,
+        areas = areas,
+        keyring = cfg.keyring_path
+    ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Initialize or plan a `live-build` workspace tree.
+pub fn init_or_plan_tree(
+    root: &Path,
+    cfg: &LiveBuildConfig,
+    dry_run: bool,
+) -> Result<BuildPlan, LiveBuildError> {
+    validate_safe_path(root)?;
+    let auto_cfg = render_auto_config(cfg)?;
+    let deb822 = render_deb822_sources(cfg)?;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
+    let stages = vec![
+        format!("bootstrap {} ({})", cfg.suite, cfg.architecture),
+        format!(
+            "chroot install {} packages with deb822 Signed-By={}",
+            cfg.packages.len(),
+            cfg.keyring_path
+        ),
+        "binary_rootfs squashfs (zstd, deterministic mtime)".into(),
+        format!(
+            "binary_iso xorriso hybrid UEFI+BIOS (SOURCE_DATE_EPOCH={})",
+            cfg.source_date_epoch
+        ),
+    ];
 
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
+    if !dry_run {
+        fs::create_dir_all(root.join("auto")).map_err(|e| LiveBuildError::Io(e.to_string()))?;
+        fs::create_dir_all(root.join("config/archives"))
+            .map_err(|e| LiveBuildError::Io(e.to_string()))?;
+        fs::create_dir_all(root.join("config/package-lists"))
+            .map_err(|e| LiveBuildError::Io(e.to_string()))?;
+        fs::write(root.join("auto/config"), auto_cfg)
+            .map_err(|e| LiveBuildError::Io(e.to_string()))?;
+        fs::write(root.join("config/archives/sigmaos.sources"), deb822)
+            .map_err(|e| LiveBuildError::Io(e.to_string()))?;
+        if !cfg.packages.is_empty() {
+            fs::write(
+                root.join("config/package-lists/sigmaos.list.chroot"),
+                format!("{}\n", cfg.packages.join("\n")),
+            )
+            .map_err(|e| LiveBuildError::Io(e.to_string()))?;
         }
     }
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
+    Ok(BuildPlan {
+        suite: cfg.suite.clone(),
+        architecture: cfg.architecture.clone(),
+        source_date_epoch: cfg.source_date_epoch,
+        stages,
+        dry_run,
+    })
+}
+
+/// Validate an existing `live-build` workspace directory for compliance.
+pub fn validate_tree(root: &Path) -> Result<(), LiveBuildError> {
+    validate_safe_path(root)?;
+    let auto_cfg = root.join("auto/config");
+    if !auto_cfg.is_file() {
+        return Err(LiveBuildError::Validation(format!(
+            "missing {}",
+            auto_cfg.display()
+        )));
+    }
+    let sources = root.join("config/archives/sigmaos.sources");
+    if !sources.is_file() {
+        return Err(LiveBuildError::Validation(format!(
+            "missing {}",
+            sources.display()
+        )));
+    }
+    let raw_sources =
+        fs::read_to_string(&sources).map_err(|e| LiveBuildError::Io(e.to_string()))?;
+    if !raw_sources.contains("Signed-By:") || raw_sources.contains("apt-key") {
+        return Err(LiveBuildError::Validation(
+            "sources must use Signed-By: and never apt-key".into(),
+        ));
+    }
+    for suite in FLOATING_SUITES {
+        let token = format!("Suites: {suite}");
+        if raw_sources.contains(&token) {
+            return Err(LiveBuildError::FloatingSuite((*suite).to_string()));
         }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
     }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+    Ok(())
 }

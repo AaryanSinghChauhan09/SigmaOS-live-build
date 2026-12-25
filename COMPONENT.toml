@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-live-build"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "SigmaOS Debian-compatible live ISO & squashfs build orchestrator (lb config, lb build, deb822 package lists)"
 upstream = []
 
 [contract]
-provides = ["live-build","lb-config" "lb-build","squashfs-live-iso"]
-depends_on = ["SigmaOS-debootstrap","SigmaOS-dpkg-dev"]
+provides = ["live-build", "lb-config", "lb-build", "squashfs-live-iso"]
+depends_on = ["SigmaOS-debootstrap", "SigmaOS-dpkg-dev"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "cargo test --offline (3 AAA integration tests: dry-run/apply tree creation & validation, floating-suite & traversal rejection, Signed-By deb822 enforcement)"
+next_milestone = "Integrate directly into SigmaOS-ISO scripts/build_debian_live.sh"

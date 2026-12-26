@@ -76,3 +76,19 @@ fn validate_tree_rejects_missing_signed_by() {
     // Assert
     assert!(matches!(err, LiveBuildError::Validation(_)));
 }
+
+#[test]
+fn deb822_includes_security_pocket_and_supports_armhf() {
+    // Arrange
+    let mut cfg = sample_config();
+    cfg.architecture = "armhf".into();
+
+    // Act
+    let sources = render_deb822_sources(&cfg).expect("armhf + security stanza");
+
+    // Assert
+    assert!(sources.contains("Suites: trixie trixie-updates"));
+    assert!(sources.contains("Suites: trixie-security"));
+    assert!(sources.contains("URIs: https://security.debian.org/debian-security"));
+    assert!(sources.contains("Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg"));
+}

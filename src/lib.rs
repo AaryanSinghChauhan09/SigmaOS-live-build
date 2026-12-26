@@ -33,7 +33,7 @@ pub enum LiveBuildError {
 }
 
 /// Supported target architectures.
-pub const SUPPORTED_ARCHES: &[&str] = &["amd64", "arm64", "riscv64"];
+pub const SUPPORTED_ARCHES: &[&str] = &["amd64", "arm64", "armhf", "riscv64"];
 
 /// Floating suite names rejected for reproducible live builds.
 pub const FLOATING_SUITES: &[&str] = &["stable", "testing", "oldstable", "oldoldstable"];
@@ -159,6 +159,12 @@ pub fn render_deb822_sources(cfg: &LiveBuildConfig) -> Result<String, LiveBuildE
          URIs: https://deb.debian.org/debian\n\
          Suites: {suite} {suite}-updates\n\
          Components: {areas}\n\
+         Signed-By: {keyring}\n\
+         \n\
+         Types: deb\n\
+         URIs: https://security.debian.org/debian-security\n\
+         Suites: {suite}-security\n\
+         Components: {areas}\n\
          Signed-By: {keyring}\n",
         suite = cfg.suite,
         areas = areas,
@@ -227,6 +233,19 @@ pub fn validate_tree(root: &Path) -> Result<(), LiveBuildError> {
             "missing {}",
             auto_cfg.display()
         )));
+    }
+    let raw_auto = fs::read_to_string(&auto_cfg).map_err(|e| LiveBuildError::Io(e.to_string()))?;
+    if !raw_auto.contains("SOURCE_DATE_EPOCH") {
+        return Err(LiveBuildError::Validation(
+            "auto/config must pin SOURCE_DATE_EPOCH for reproducible builds".into(),
+        ));
+    }
+    for suite in FLOATING_SUITES {
+        let dist_flag = format!("--distribution \"{suite}\"");
+        let dist_flag_unquoted = format!("--distribution {suite}");
+        if raw_auto.contains(&dist_flag) || raw_auto.contains(&dist_flag_unquoted) {
+            return Err(LiveBuildError::FloatingSuite((*suite).to_string()));
+        }
     }
     let sources = root.join("config/archives/sigmaos.sources");
     if !sources.is_file() {

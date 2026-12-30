@@ -73,9 +73,11 @@ Architecture: ${ARCH}
 Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: DEPENDS
-Description: SigmaOS live ISO and squashfs build orchestrator
- builds, validates, and packages live image trees for ISO assembly.
+Depends: libc6
+Description: live ISO and squashfs build orchestrator
+ sigmaos-live-build builds, validates, and packages live image
+ trees for ISO assembly: chroot configuration, package-list
+ resolution, hook execution, and image finalization.
 CTL
 
 mkdir -p "$OUT"

@@ -1,6 +1,7 @@
 ## SigmaOS-live-build
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-live-build — Development Plan
 - [LIVE-BUILD_Wiki](LIVE-BUILD_Wiki.md) — SigmaOS-live-build Component Wiki
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-live-build — Regression Matrix
 - [SIGMAOS-LIVE-BUILD_Wiki](SIGMAOS-LIVE-BUILD_Wiki.md) — SigmaOS-SigmaOS-live-build Component Wiki
